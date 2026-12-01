@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 13
+# RepoMgr-Transfer-Template: 14
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -79,11 +79,12 @@ jobs:
               for _ in range(6):
                   host,ip=public_url(url)
                   pin='['+ip+']' if ':' in ip else ip
-                  done=subprocess.run(['curl','--disable','-fsS','--proto','=https','--noproxy','*','--resolve',host+':443:'+pin,'--connect-timeout','15','--max-time','90','--max-filesize','41943040','--output',tmp,'--write-out','%{http_code}\n%header{cf-mitigated}\n%{redirect_url}','--',url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                  done=subprocess.run(['curl','--disable','-fsS','--proto','=https','--noproxy','*','--resolve',host+':443:'+pin,'--connect-timeout','15','--max-time','90','--max-filesize','94371840','--output',tmp,'--write-out','%{http_code}\n%header{cf-mitigated}\n%{redirect_url}','--',url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
                   status,_,metadata=done.stdout.partition('\n')
                   mitigation,_,redirect=metadata.partition('\n')
                   if mitigation.strip().lower()=='challenge': raise ValueError('cloudflare_challenge')
                   if status=='403': raise ValueError('http_forbidden')
+                  if done.returncode==63: raise ValueError('file_too_large')
                   if done.returncode: raise ValueError('download_failed')
                   if status in ('301','302','303','307','308') and redirect:
                       url=urljoin(url,redirect.strip()); continue
@@ -248,7 +249,6 @@ jobs:
                   if process.poll() is None: kill()
                   process.stdout.close(); process.wait()
 
-
           def previous_repo_file(name, expected, previous):
               # Only a prior result for this task authorizes a path. Neither a filename
               # guess nor an untracked/modified checkout file can bypass the upstream.
@@ -257,7 +257,7 @@ jobs:
                   path=row.get('repo_path')
                   if not isinstance(path,str) or not re.fullmatch(r'debs/[A-Za-z0-9._+~-]+\.deb',path) or '..' in path: continue
                   dest=Path(path)
-                  if dest.is_symlink() or not dest.is_file() or dest.stat().st_size>41943040: continue
+                  if dest.is_symlink() or not dest.is_file() or dest.stat().st_size>94371840: continue
                   if hashlib.sha256(dest.read_bytes()).hexdigest()!=expected.lower(): continue
                   try:
                       subprocess.run(['git','ls-files','--error-unmatch','--',path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
@@ -286,8 +286,13 @@ jobs:
                           results.append(result); continue
                       fd,tmp=tempfile.mkstemp(suffix='.deb'); os.close(fd)
                       download(url,tmp)
-                      data=Path(tmp).read_bytes(); digest=hashlib.sha256(data).hexdigest()
-                      if len(data)>41943040 or not data.startswith(b'!<arch>\n'): raise ValueError('invalid_archive')
+                      # curl caps streamed bytes even without Content-Length. Independently
+                      # bound the saved file before reading; never trust an input size hint.
+                      if Path(tmp).stat().st_size>94371840: raise ValueError('file_too_large')
+                      with open(tmp,'rb') as downloaded: data=downloaded.read(94371841)
+                      if len(data)>94371840: raise ValueError('file_too_large')
+                      digest=hashlib.sha256(data).hexdigest()
+                      if not data.startswith(b'!<arch>\n'): raise ValueError('invalid_archive')
                       if expected.lower()!=digest: raise ValueError('checksum_mismatch')
                       validate_compressed_member(tmp)
                       fields=validate_control(tmp)
@@ -301,7 +306,7 @@ jobs:
                           result['status']='skipped'
                       else: dest.write_bytes(data); result['status']='success'
                   except Exception as error:
-                      allowed={'unsafe_url','dns_failed','download_failed','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
+                      allowed={'unsafe_url','dns_failed','download_failed','file_too_large','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
                       result['error']=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'transfer_failed'
                   finally:
                       if tmp: Path(tmp).unlink(missing_ok=True)
@@ -502,12 +507,11 @@ jobs:
                   timer.cancel()
                   if process.poll() is None: kill()
                   process.stdout.close(); process.wait()
-
           # END SHARED CONTROL VALIDATION
           from pathlib import Path
           import resource
           for package in Path('debs').rglob('*.deb'):
-              if package.is_symlink() or package.stat().st_size>41943040: raise SystemExit('Invalid repository deb')
+              if package.is_symlink() or package.stat().st_size>94371840: raise SystemExit('Invalid repository deb')
               validate_control(package)
           def scan_limits():
               resource.setrlimit(resource.RLIMIT_FSIZE,(16*1024*1024+1,16*1024*1024+1))
