@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 12
+# RepoMgr-Transfer-Template: 13
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -168,7 +168,105 @@ jobs:
                   process.stdout.close()
                   process.wait()
 
-          def transfer(items):
+          def parse_control(data):
+              # Byte budgets are deliberately no looser than the App's record budgets.
+              if not data or len(data)>1024*1024: raise ValueError('control_resource_limit')
+              try: text=data.decode('utf-8')
+              except UnicodeDecodeError: raise ValueError('invalid_control') from None
+              fields={}; current=None; continuations=0
+              lines=text.splitlines()
+              if len(lines)>8192: raise ValueError('control_resource_limit')
+              for line in lines:
+                  if len(line.encode('utf-8'))>65536: raise ValueError('control_resource_limit')
+                  if not line.strip(): continue
+                  if line.startswith((' ','\t')):
+                      continuations+=1
+                      if current is None or continuations>4096: raise ValueError('invalid_control')
+                      fields[current]+='\n'+line[1:]
+                  else:
+                      match=re.fullmatch(r'([A-Za-z0-9-]+):[ \t]*(.*)',line)
+                      if not match: raise ValueError('invalid_control')
+                      current=match[1].lower()
+                      if current in fields: raise ValueError('invalid_control')
+                      fields[current]=match[2]
+                      # Leave room for dpkg-scanpackages' integrity fields.
+                      if len(fields)>120: raise ValueError('control_resource_limit')
+                  if len(fields[current].encode('utf-8'))>65536: raise ValueError('control_resource_limit')
+              identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
+              if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
+                  raise ValueError('invalid_control')
+              return identity
+
+          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10):
+              # Consume dpkg's control tar as a bounded stream, never dpkg-deb -f (which
+              # materializes arbitrarily expanded fields before the caller sees them).
+              process=subprocess.Popen(['dpkg-deb','--ctrl-tarfile',str(path)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+              expired=threading.Event()
+              def kill():
+                  try:
+                      if sys.platform=='linux': os.killpg(process.pid,signal.SIGKILL)
+                      else: process.kill()
+                  except ProcessLookupError: pass
+              def timed_out():
+                  expired.set(); kill()
+              timer=threading.Timer(timeout,timed_out); timer.daemon=True; timer.start()
+              class BoundedStream:
+                  def __init__(self): self.total=0
+                  def read(self,size=-1):
+                      chunk=process.stdout.read(min(size if size>=0 else 32768,32768))
+                      self.total+=len(chunk)
+                      # Tar headers/padding have an independent finite allowance.
+                      if self.total>maximum_bytes+1024*1024: raise ValueError('control_resource_limit')
+                      return chunk
+              stream=BoundedStream(); control=None
+              try:
+                  entries=0; expanded=0
+                  with tarfile.open(fileobj=stream,mode='r|') as archive:
+                      for member in archive:
+                          entries+=1; expanded+=member.size
+                          if entries>maximum_entries or member.size<0 or expanded>maximum_bytes or member.size>maximum_bytes:
+                              raise ValueError('control_resource_limit')
+                          if not (member.isfile() or member.isdir()) or member.linkname: raise ValueError('invalid_control')
+                          if member.isfile():
+                              with archive.extractfile(member) as content:
+                                  data=content.read(maximum_bytes+1)
+                              if len(data)!=member.size: raise ValueError('invalid_control')
+                              if member.name in ('control','./control'):
+                                  if control is not None: raise ValueError('invalid_control')
+                                  control=parse_control(data)
+                  while stream.read(32768): pass
+                  status=process.wait()
+                  if expired.is_set(): raise ValueError('control_timeout')
+                  if status or control is None: raise ValueError('invalid_control')
+                  return control
+              except Exception as error:
+                  if expired.is_set(): raise ValueError('control_timeout') from None
+                  if isinstance(error,ValueError) and str(error) in ('control_resource_limit','invalid_control'): raise
+                  raise ValueError('invalid_control') from None
+              finally:
+                  timer.cancel()
+                  if process.poll() is None: kill()
+                  process.stdout.close(); process.wait()
+
+
+          def previous_repo_file(name, expected, previous):
+              # Only a prior result for this task authorizes a path. Neither a filename
+              # guess nor an untracked/modified checkout file can bypass the upstream.
+              for row in previous or []:
+                  if not isinstance(row,dict) or row.get('filename')!=name or row.get('sha256')!=expected.lower() or row.get('status') not in ('success','skipped'): continue
+                  path=row.get('repo_path')
+                  if not isinstance(path,str) or not re.fullmatch(r'debs/[A-Za-z0-9._+~-]+\.deb',path) or '..' in path: continue
+                  dest=Path(path)
+                  if dest.is_symlink() or not dest.is_file() or dest.stat().st_size>41943040: continue
+                  if hashlib.sha256(dest.read_bytes()).hexdigest()!=expected.lower(): continue
+                  try:
+                      subprocess.run(['git','ls-files','--error-unmatch','--',path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                      subprocess.run(['git','diff','--quiet','HEAD','--',path],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                  except (OSError,subprocess.SubprocessError): continue
+                  return dest
+              return None
+
+          def transfer(items, previous=None):
               if not isinstance(items,list) or not 0<len(items)<=20: raise ValueError('invalid_batch')
               results=[]; seen=set()
               Path('debs').mkdir(exist_ok=True)
@@ -181,13 +279,18 @@ jobs:
                       result['filename']=name; seen.add(name)
                       expected=item.get('sha256','')
                       if not isinstance(expected,str) or not re.fullmatch(r'[A-Fa-f0-9]{64}',expected): raise ValueError('invalid_sha256')
+                      cached=previous_repo_file(name,expected,previous)
+                      if cached is not None:
+                          validate_control(cached)
+                          result.update(status='skipped',repo_path=cached.as_posix(),sha256=expected.lower())
+                          results.append(result); continue
                       fd,tmp=tempfile.mkstemp(suffix='.deb'); os.close(fd)
                       download(url,tmp)
                       data=Path(tmp).read_bytes(); digest=hashlib.sha256(data).hexdigest()
                       if len(data)>41943040 or not data.startswith(b'!<arch>\n'): raise ValueError('invalid_archive')
                       if expected.lower()!=digest: raise ValueError('checksum_mismatch')
                       validate_compressed_member(tmp)
-                      fields=[subprocess.check_output(['dpkg-deb','-f',tmp,k],text=True,stderr=subprocess.PIPE).strip() for k in ['Package','Version','Architecture']]
+                      fields=validate_control(tmp)
                       if not all(fields) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',fields[0]): raise ValueError('invalid_control')
                       validate_payload(tmp)
                       dest=Path('debs')/re.sub(r'[^A-Za-z0-9._+-]','_', '_'.join(fields)+'.deb')
@@ -198,7 +301,7 @@ jobs:
                           result['status']='skipped'
                       else: dest.write_bytes(data); result['status']='success'
                   except Exception as error:
-                      allowed={'unsafe_url','dns_failed','download_failed','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
+                      allowed={'unsafe_url','dns_failed','download_failed','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
                       result['error']=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'transfer_failed'
                   finally:
                       if tmp: Path(tmp).unlink(missing_ok=True)
@@ -207,7 +310,9 @@ jobs:
 
           task=os.environ['TASK_ID']
           if not re.fullmatch('[A-Za-z0-9-]{1,64}',task): raise ValueError('invalid task identifier')
-          results=transfer(json.loads(os.environ['FILES']))
+          prior=Path('.repomgr-results',task+'.json')
+          previous=json.loads(prior.read_text()) if prior.is_file() and prior.stat().st_size<=65536 else []
+          results=transfer(json.loads(os.environ['FILES']), previous)
           Path('.repomgr-results').mkdir(exist_ok=True)
           Path('.repomgr-results',task+'.json').write_text(json.dumps(results,ensure_ascii=False),encoding='utf-8')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
@@ -276,6 +381,14 @@ jobs:
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
         id: pages
         if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+      # Authenticated Jobs API exposes actual build SHA, not trigger head_sha.
+      - name: Capture actual publication commit
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        id: publication_identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Build package index
         env:
           REPOMGR_PAGES_URL: ${{ steps.pages.outputs.base_url }}
@@ -307,11 +420,100 @@ jobs:
             cp -f icon.png CydiaIcon.png public/ 2>/dev/null || true
             (
             cd public
-            if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-              sudo -n dpkg-scanpackages --multiversion debs /dev/null > Packages
-            else
-              dpkg-scanpackages --multiversion debs /dev/null > Packages
-            fi
+          python3 - <<'PYCONTROL'
+          # BEGIN SHARED CONTROL VALIDATION
+          import os,re,subprocess,tarfile,threading,signal,sys
+          def parse_control(data):
+              # Byte budgets are deliberately no looser than the App's record budgets.
+              if not data or len(data)>1024*1024: raise ValueError('control_resource_limit')
+              try: text=data.decode('utf-8')
+              except UnicodeDecodeError: raise ValueError('invalid_control') from None
+              fields={}; current=None; continuations=0
+              lines=text.splitlines()
+              if len(lines)>8192: raise ValueError('control_resource_limit')
+              for line in lines:
+                  if len(line.encode('utf-8'))>65536: raise ValueError('control_resource_limit')
+                  if not line.strip(): continue
+                  if line.startswith((' ','\t')):
+                      continuations+=1
+                      if current is None or continuations>4096: raise ValueError('invalid_control')
+                      fields[current]+='\n'+line[1:]
+                  else:
+                      match=re.fullmatch(r'([A-Za-z0-9-]+):[ \t]*(.*)',line)
+                      if not match: raise ValueError('invalid_control')
+                      current=match[1].lower()
+                      if current in fields: raise ValueError('invalid_control')
+                      fields[current]=match[2]
+                      # Leave room for dpkg-scanpackages' integrity fields.
+                      if len(fields)>120: raise ValueError('control_resource_limit')
+                  if len(fields[current].encode('utf-8'))>65536: raise ValueError('control_resource_limit')
+              identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
+              if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
+                  raise ValueError('invalid_control')
+              return identity
+
+          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10):
+              # Consume dpkg's control tar as a bounded stream, never dpkg-deb -f (which
+              # materializes arbitrarily expanded fields before the caller sees them).
+              process=subprocess.Popen(['dpkg-deb','--ctrl-tarfile',str(path)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+              expired=threading.Event()
+              def kill():
+                  try:
+                      if sys.platform=='linux': os.killpg(process.pid,signal.SIGKILL)
+                      else: process.kill()
+                  except ProcessLookupError: pass
+              def timed_out():
+                  expired.set(); kill()
+              timer=threading.Timer(timeout,timed_out); timer.daemon=True; timer.start()
+              class BoundedStream:
+                  def __init__(self): self.total=0
+                  def read(self,size=-1):
+                      chunk=process.stdout.read(min(size if size>=0 else 32768,32768))
+                      self.total+=len(chunk)
+                      # Tar headers/padding have an independent finite allowance.
+                      if self.total>maximum_bytes+1024*1024: raise ValueError('control_resource_limit')
+                      return chunk
+              stream=BoundedStream(); control=None
+              try:
+                  entries=0; expanded=0
+                  with tarfile.open(fileobj=stream,mode='r|') as archive:
+                      for member in archive:
+                          entries+=1; expanded+=member.size
+                          if entries>maximum_entries or member.size<0 or expanded>maximum_bytes or member.size>maximum_bytes:
+                              raise ValueError('control_resource_limit')
+                          if not (member.isfile() or member.isdir()) or member.linkname: raise ValueError('invalid_control')
+                          if member.isfile():
+                              with archive.extractfile(member) as content:
+                                  data=content.read(maximum_bytes+1)
+                              if len(data)!=member.size: raise ValueError('invalid_control')
+                              if member.name in ('control','./control'):
+                                  if control is not None: raise ValueError('invalid_control')
+                                  control=parse_control(data)
+                  while stream.read(32768): pass
+                  status=process.wait()
+                  if expired.is_set(): raise ValueError('control_timeout')
+                  if status or control is None: raise ValueError('invalid_control')
+                  return control
+              except Exception as error:
+                  if expired.is_set(): raise ValueError('control_timeout') from None
+                  if isinstance(error,ValueError) and str(error) in ('control_resource_limit','invalid_control'): raise
+                  raise ValueError('invalid_control') from None
+              finally:
+                  timer.cancel()
+                  if process.poll() is None: kill()
+                  process.stdout.close(); process.wait()
+
+          # END SHARED CONTROL VALIDATION
+          from pathlib import Path
+          import resource
+          for package in Path('debs').rglob('*.deb'):
+              if package.is_symlink() or package.stat().st_size>41943040: raise SystemExit('Invalid repository deb')
+              validate_control(package)
+          def scan_limits():
+              resource.setrlimit(resource.RLIMIT_FSIZE,(16*1024*1024+1,16*1024*1024+1))
+          with open('Packages','wb') as output:
+              subprocess.run(['dpkg-scanpackages','--multiversion','debs','/dev/null'],stdout=output,stderr=subprocess.DEVNULL,check=True,timeout=120,preexec_fn=scan_limits)
+          PYCONTROL
           python3 - <<'PYMETADATA'
           import json,re,os
           from urllib.parse import urljoin
@@ -355,7 +557,33 @@ jobs:
               raise SystemExit('Signed repository requires REPOMGR_SIGNING_KEY (and optional REPOMGR_SIGNING_PASSPHRASE); refusing stale signatures')
           # Root Packages is the shared indexer contract. Reject unsupported variants rather
           # than publishing an old index with freshly calculated (but misleading) hashes.
+          # Validate BOTH built-in and custom indexer output before compression/deployment.
+          if Path('Packages').stat().st_size>16*1024*1024: raise SystemExit('Packages exceeds App 16 MiB budget')
           data=Path('Packages').read_bytes()
+          text_index=data.decode('utf-8')
+          lines=text_index.splitlines()
+          if len(lines)>500000: raise SystemExit('Packages line budget exceeded')
+          stanzas=fields=entry_fields=continuations=0; opened=False; current=None; values={}
+          for line in lines:
+              if len(line.encode('utf-8'))>65536: raise SystemExit('Packages line too long')
+              if not line.strip():
+                  opened=False; entry_fields=continuations=0; current=None; values={}; continue
+              if not opened:
+                  stanzas+=1; opened=True
+                  if stanzas>20000: raise SystemExit('Packages stanza budget exceeded')
+              if line.startswith((' ','\t')):
+                  continuations+=1
+                  if continuations>4096 or current is None: raise SystemExit('Packages continuation budget exceeded')
+                  values[current]+='\n'+line[1:]
+              else:
+                  fields+=1; entry_fields+=1
+                  if fields>240000 or entry_fields>128: raise SystemExit('Packages field budget exceeded')
+                  match=re.fullmatch(r'([A-Za-z0-9-]+):[ \t]*(.*)',line)
+                  if not match: raise SystemExit('Malformed Packages field')
+                  current=match[1].lower()
+                  if current in values: raise SystemExit('Duplicate Packages field')
+                  values[current]=match[2]
+              if len(values[current].encode('utf-8'))>65536: raise SystemExit('Packages field too long')
           Path('Packages.gz').write_bytes(gzip.compress(data,mtime=0))
           Path('Packages.bz2').write_bytes(bz2.compress(data))
           for suffix,fmt in (('xz',lzma.FORMAT_XZ),('lzma',lzma.FORMAT_ALONE)):
@@ -439,9 +667,11 @@ jobs:
           if [ ! -f index.html ]; then
             printf '<!doctype html><meta charset=utf-8><meta name=viewport content=width=device-width><title>APT Repository</title><h1>APT Repository</h1><p>添加此地址到 Sileo。</p>' > index.html
           fi
-      - name: Record publication provenance
+      - name: Record publication provenance ${{ steps.publication_identity.outputs.commit }}
         if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
         shell: bash
+        env:
+          PUBLICATION_COMMIT: ${{ steps.publication_identity.outputs.commit }}
         run: |
           python3 - <<'PYPROVENANCE'
           import hashlib,json,os,subprocess
@@ -449,7 +679,9 @@ jobs:
           root=Path('public')
           index=root/'Packages'
           if not index.is_file(): raise SystemExit('Missing published Packages index')
-          manifest={'schema':1,'repository':os.environ['GITHUB_REPOSITORY'],'commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'runID':os.environ['GITHUB_RUN_ID'],'indexSHA256':hashlib.sha256(index.read_bytes()).hexdigest()}
+          commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          if commit!=os.environ['PUBLICATION_COMMIT']: raise SystemExit('Build commit changed during indexing')
+          manifest={'schema':2,'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],'repository':os.environ['GITHUB_REPOSITORY'],'commit':commit,'runID':os.environ['GITHUB_RUN_ID'],'indexSHA256':hashlib.sha256(index.read_bytes()).hexdigest()}
           (root/'.repomgr-publication.json').write_text(json.dumps(manifest)+'\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary: summary.write('\nPublication commit: `'+manifest['commit']+'`\nIndex SHA256: `'+manifest['indexSHA256']+'`\n')
           PYPROVENANCE
