@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 14
+# RepoMgr-Transfer-Template: 15
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -57,17 +57,60 @@ jobs:
           set -euo pipefail
           python3 <<'PYTRANSFER'
           import json, os, re, subprocess, tempfile, hashlib, socket, ipaddress, tarfile, threading, signal, sys
-          from urllib.parse import urlsplit, urljoin
+          from urllib.parse import urlsplit, urljoin, parse_qsl, unquote
+          from datetime import datetime, timezone
           from pathlib import Path
 
-          def public_url(url):
-              if not isinstance(url,str) or len(url)>4096 or any(c.isspace() or ord(c)<32 for c in url) or "\\" in url:
-                  raise ValueError('unsafe_url')
-              p=urlsplit(url)
-              if p.scheme!='https' or not p.hostname or p.username is not None or p.password is not None or '?' in url or '#' in url or p.port not in (None,443):
-                  raise ValueError('unsafe_url')
-              host=p.hostname.encode('idna').decode('ascii')
-              if host.endswith('.') or not re.fullmatch(r'[A-Za-z0-9.-]+',host): raise ValueError('unsafe_url')
+          def validate_signed_redirect(url, original):
+              # Narrow compatibility exception: Havoc's package endpoint -> its artifact
+              # host for the SAME package/file. Never accept arbitrary presigned URLs.
+              try:
+                  source=urlsplit(original); target=urlsplit(url)
+                  match=re.fullmatch(r'/api/download/package/([a-f0-9]{24})/([A-Za-z0-9._+~-]+\.deb)',source.path)
+                  if source.scheme!='https' or source.hostname!='havoc.app' or source.port not in (None,443) or source.username is not None or source.password is not None or source.query or source.fragment or not match:
+                      raise ValueError('invalid_signed_redirect')
+                  if target.scheme!='https' or target.hostname!='files.havoc.app' or target.port not in (None,443) or target.username is not None or target.password is not None or '#' in url or not target.query or len(url)>8192:
+                      raise ValueError('invalid_signed_redirect')
+                  artifact=re.fullmatch(r'/artifacts/([a-f0-9]{24})/([a-f0-9]{24})/([A-Za-z0-9._+~-]+\.deb)',target.path)
+                  if not artifact or artifact[1]!=match[1] or artifact[3]!=match[2]: raise ValueError('invalid_signed_redirect')
+                  decoded=unquote(url,errors='strict')
+                  if any(c.isspace() or ord(c)<32 or ord(c)==127 for c in decoded) or '\\' in decoded:
+                      raise ValueError('invalid_signed_redirect')
+                  if re.search(r'%(?![0-9A-Fa-f]{2})',target.query): raise ValueError('invalid_signed_redirect')
+                  pairs=parse_qsl(target.query,keep_blank_values=True,strict_parsing=True,max_num_fields=8,errors='strict')
+                  fields=dict(pairs)
+                  required={'X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature','X-Amz-SignedHeaders'}
+                  if len(pairs)!=len(fields) or not required<=fields.keys() or not fields.keys()<=required|{'X-Amz-Security-Token'}:
+                      raise ValueError('invalid_signed_redirect')
+                  if fields['X-Amz-Algorithm']!='AWS4-HMAC-SHA256' or fields['X-Amz-SignedHeaders']!='host' or not re.fullmatch(r'[A-Fa-f0-9]{64}',fields['X-Amz-Signature']):
+                      raise ValueError('invalid_signed_redirect')
+                  stamp=fields['X-Amz-Date']
+                  if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z',stamp) or not re.fullmatch(r'[1-9][0-9]{0,3}',fields['X-Amz-Expires']): raise ValueError('invalid_signed_redirect')
+                  expires=int(fields['X-Amz-Expires'])
+                  if not 1<=expires<=3600: raise ValueError('invalid_signed_redirect')
+                  scope=fields['X-Amz-Credential'].split('/')
+                  if len(scope)!=5 or not re.fullmatch(r'[A-Za-z0-9]{16,128}',scope[0]) or scope[1]!=stamp[:8] or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',scope[2]) or scope[3:]!=['s3','aws4_request']:
+                      raise ValueError('invalid_signed_redirect')
+                  if 'X-Amz-Security-Token' in fields and not re.fullmatch(r'[A-Za-z0-9+/=_-]{1,2048}',fields['X-Amz-Security-Token']): raise ValueError('invalid_signed_redirect')
+                  signed_at=datetime.strptime(stamp,'%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+                  age=(datetime.now(timezone.utc)-signed_at).total_seconds()
+                  if age < -60 or age > expires: raise ValueError('invalid_signed_redirect')
+              except (ValueError,UnicodeError,TypeError,KeyError):
+                  # Do not expose signed URLs, credentials, tokens or parsing details.
+                  raise ValueError('invalid_signed_redirect') from None
+              return True
+
+          def public_url(url, allow_signed_redirect=False):
+              if not isinstance(url,str) or len(url)>(8192 if allow_signed_redirect else 4096): raise ValueError('unsafe_url')
+              try:
+                  decoded=unquote(url,errors='strict')
+                  if any(c.isspace() or ord(c)<32 or ord(c)==127 for c in decoded) or '\\' in decoded: raise ValueError('unsafe_url')
+                  p=urlsplit(url)
+                  if p.scheme!='https' or not p.hostname or p.username is not None or p.password is not None or ('?' in url and not allow_signed_redirect) or '#' in url or p.port not in (None,443):
+                      raise ValueError('unsafe_url')
+                  host=p.hostname.encode('idna').decode('ascii')
+                  if host.endswith('.') or not re.fullmatch(r'[A-Za-z0-9.-]+',host): raise ValueError('unsafe_url')
+              except (ValueError,UnicodeError): raise ValueError('unsafe_url') from None
               try: addresses={entry[4][0] for entry in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)}
               except OSError: raise ValueError('dns_failed') from None
               if not addresses or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast for ip in addresses):
@@ -75,9 +118,11 @@ jobs:
               return host,sorted(addresses)[0]
 
           def download(url,tmp):
-              # Resolve and pin each hop; never let curl follow an unchecked redirect or use a proxy.
+              # Each hop is independently audited and DNS-pinned. No proxy, ambient curl
+              # credentials, redirects, cookies or Authorization headers are forwarded.
+              original=url; signed=False
               for _ in range(6):
-                  host,ip=public_url(url)
+                  host,ip=public_url(url,allow_signed_redirect=signed)
                   pin='['+ip+']' if ':' in ip else ip
                   done=subprocess.run(['curl','--disable','-fsS','--proto','=https','--noproxy','*','--resolve',host+':443:'+pin,'--connect-timeout','15','--max-time','90','--max-filesize','94371840','--output',tmp,'--write-out','%{http_code}\n%header{cf-mitigated}\n%{redirect_url}','--',url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
                   status,_,metadata=done.stdout.partition('\n')
@@ -87,7 +132,16 @@ jobs:
                   if done.returncode==63: raise ValueError('file_too_large')
                   if done.returncode: raise ValueError('download_failed')
                   if status in ('301','302','303','307','308') and redirect:
-                      url=urljoin(url,redirect.strip()); continue
+                      # urljoin removes an empty fragment/query; reject markers
+                      # on the received Location BEFORE normalizing the URL.
+                      if '#' in redirect: raise ValueError('invalid_signed_redirect' if '?' in redirect else 'unsafe_url')
+                      target=urljoin(url,redirect.strip()); signed=False
+                      if '?' in target or '?' in redirect:
+                          # Only the original Havoc API response may introduce a signed URL.
+                          # Artifact responses cannot extend this privilege to another hop.
+                          if url!=original or urlsplit(original).hostname!='havoc.app': raise ValueError('unsafe_url')
+                          signed=validate_signed_redirect(target,original)
+                      url=target; continue
                   if status!='200': raise ValueError('download_failed')
                   return
               raise ValueError('redirect_limit')
@@ -306,7 +360,7 @@ jobs:
                           result['status']='skipped'
                       else: dest.write_bytes(data); result['status']='success'
                   except Exception as error:
-                      allowed={'unsafe_url','dns_failed','download_failed','file_too_large','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
+                      allowed={'unsafe_url','invalid_signed_redirect','dns_failed','download_failed','file_too_large','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
                       result['error']=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'transfer_failed'
                   finally:
                       if tmp: Path(tmp).unlink(missing_ok=True)
