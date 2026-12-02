@@ -1,0 +1,49 @@
+{
+  "icon" : "file:\/\/\/var\/jb\/Applications\/Sevenfold.app\/AppIcon60x60@2x.png",
+  "tabs" : [
+    {
+      "tabname" : "详情",
+      "class" : "DepictionStackView",
+      "views" : [
+        {
+          "class" : "DepictionHeaderView",
+          "title" : "自动续签"
+        },
+        {
+          "class" : "DepictionMarkdownView",
+          "useSpacing" : true,
+          "markdown" : "自动应用程序签名。\nSevenfold使用您的个人身份自动为您的侧载应用程序签名\nApple ID。使用预定的自动续订功能对您的应用程序进行签名，\n可配置的条件和后台签名——即使您的设备\n锁定。\n.\n功能\n•自动签名——使用可配置的Wi-Fi安排签名任务，\n充电和重试选项。\n•批量注册——同时注册三个应用程序。\n•直接IPA安装——通过Sevenfold直接安装.IPA文件。\n•应用ID跟踪——监控免费Apple ID帐户的应用ID使用情况。\n•共享证书——在您的设备上使用单一签名证书。\n•服务器回退--自动回退到其他登录服务器\n必要时。\n•多语言支持——提供九种语言版本。\n•原生iPad支持——为iPad设计的优化界面。\n.\n需求\n•iOS 15或更高版本\n•Rootless或RootHide越狱"
+        },
+        {
+          "class" : "DepictionSeparatorView"
+        },
+        {
+          "class" : "DepictionHeaderView",
+          "title" : "插件信息"
+        },
+        {
+          "class" : "DepictionTableTextView",
+          "title" : "版本",
+          "text" : "1.0.1"
+        },
+        {
+          "class" : "DepictionTableTextView",
+          "title" : "作者",
+          "text" : "T4MAG0"
+        },
+        {
+          "class" : "DepictionTableTextView",
+          "title" : "依赖",
+          "text" : "firmware (>= 15.0), uikittools"
+        }
+      ]
+    }
+  ],
+  "class" : "DepictionTabView",
+  "repomgr" : {
+    "Author" : "T4MAG0",
+    "Name" : "自动续签",
+    "Description" : "自动应用程序签名。\nSevenfold使用您的个人身份自动为您的侧载应用程序签名\nApple ID。使用预定的自动续订功能对您的应用程序进行签名，\n可配置的条件和后台签名——即使您的设备\n锁定。\n.\n功能\n•自动签名——使用可配置的Wi-Fi安排签名任务，\n充电和重试选项。\n•批量注册——同时注册三个应用程序。\n•直接IPA安装——通过Sevenfold直接安装.IPA文件。\n•应用ID跟踪——监控免费Apple ID帐户的应用ID使用情况。\n•共享证书——在您的设备上使用单一签名证书。\n•服务器回退--自动回退到其他登录服务器\n必要时。\n•多语言支持——提供九种语言版本。\n•原生iPad支持——为iPad设计的优化界面。\n.\n需求\n•iOS 15或更高版本\n•Rootless或RootHide越狱"
+  },
+  "minVersion" : "0.4"
+}
