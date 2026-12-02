@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 15
+# RepoMgr-Transfer-Template: 17
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -60,6 +60,19 @@ jobs:
           from urllib.parse import urlsplit, urljoin, parse_qsl, unquote
           from datetime import datetime, timezone
           from pathlib import Path
+
+          def display_metadata(item):
+              # Fixed display-only fields; no source URLs or signed credentials.
+              result={}
+              if not isinstance(item,dict): return result
+              name=item.get('name')
+              if isinstance(name,str):
+                  name=name.strip()
+                  if name and len(name)<=256 and not any(ord(c)<32 or ord(c)==127 for c in name) and not any(c in name for c in ('://','?','#','\\')): result['name']=name
+              for field,limit,pattern in (("package_id",256,r'[a-z0-9][a-z0-9+.-]*'),("version",128,r'[A-Za-z0-9.+:~_-]+'),("architecture",64,r'[A-Za-z0-9.+_-]+')):
+                  value=item.get(field)
+                  if isinstance(value,str) and len(value)<=limit and re.fullmatch(pattern,value): result[field]=value
+              return result
 
           def validate_signed_redirect(url, original):
               # Narrow compatibility exception: Havoc's package endpoint -> its artifact
@@ -223,7 +236,7 @@ jobs:
                   process.stdout.close()
                   process.wait()
 
-          def parse_control(data):
+          def parse_control(data, metadata=None):
               # Byte budgets are deliberately no looser than the App's record budgets.
               if not data or len(data)>1024*1024: raise ValueError('control_resource_limit')
               try: text=data.decode('utf-8')
@@ -250,9 +263,18 @@ jobs:
               identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
               if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
                   raise ValueError('invalid_control')
+              if isinstance(metadata,dict):
+                  name=fields.get('name','').strip()
+                  if name and name!=identity[0] and len(name)<=256 and not any(ord(c)<32 or ord(c)==127 for c in name) and not any(c in name for c in ('://','?','#','\\')):
+                      metadata['name']=name
+                  metadata['package_id']=identity[0]
+                  version=identity[1]
+                  if len(version)<=128 and re.fullmatch(r'[A-Za-z0-9.+:~_-]+',version): metadata['version']=version
+                  architecture=identity[2]
+                  if len(architecture)<=64 and re.fullmatch(r'[A-Za-z0-9.+_-]+',architecture): metadata['architecture']=architecture
               return identity
 
-          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10):
+          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10, metadata=None):
               # Consume dpkg's control tar as a bounded stream, never dpkg-deb -f (which
               # materializes arbitrarily expanded fields before the caller sees them).
               process=subprocess.Popen(['dpkg-deb','--ctrl-tarfile',str(path)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -288,7 +310,7 @@ jobs:
                               if len(data)!=member.size: raise ValueError('invalid_control')
                               if member.name in ('control','./control'):
                                   if control is not None: raise ValueError('invalid_control')
-                                  control=parse_control(data)
+                                  control=parse_control(data,metadata=metadata)
                   while stream.read(32768): pass
                   status=process.wait()
                   if expired.is_set(): raise ValueError('control_timeout')
@@ -331,11 +353,14 @@ jobs:
                       url,name=item.get('url'),item.get('filename')
                       if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9._+~-]+\.deb',name) or '..' in name or name in seen: raise ValueError('invalid_filename')
                       result['filename']=name; seen.add(name)
+                      result.update(display_metadata(item))
                       expected=item.get('sha256','')
                       if not isinstance(expected,str) or not re.fullmatch(r'[A-Fa-f0-9]{64}',expected): raise ValueError('invalid_sha256')
                       cached=previous_repo_file(name,expected,previous)
                       if cached is not None:
-                          validate_control(cached)
+                          metadata={}
+                          validate_control(cached,metadata=metadata)
+                          result.update(display_metadata(metadata))
                           result.update(status='skipped',repo_path=cached.as_posix(),sha256=expected.lower())
                           results.append(result); continue
                       fd,tmp=tempfile.mkstemp(suffix='.deb'); os.close(fd)
@@ -349,7 +374,9 @@ jobs:
                       if not data.startswith(b'!<arch>\n'): raise ValueError('invalid_archive')
                       if expected.lower()!=digest: raise ValueError('checksum_mismatch')
                       validate_compressed_member(tmp)
-                      fields=validate_control(tmp)
+                      metadata={}
+                      fields=validate_control(tmp,metadata=metadata)
+                      result.update(display_metadata(metadata))
                       if not all(fields) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',fields[0]): raise ValueError('invalid_control')
                       validate_payload(tmp)
                       dest=Path('debs')/re.sub(r'[^A-Za-z0-9._+-]','_', '_'.join(fields)+'.deb')
@@ -482,7 +509,7 @@ jobs:
           python3 - <<'PYCONTROL'
           # BEGIN SHARED CONTROL VALIDATION
           import os,re,subprocess,tarfile,threading,signal,sys
-          def parse_control(data):
+          def parse_control(data, metadata=None):
               # Byte budgets are deliberately no looser than the App's record budgets.
               if not data or len(data)>1024*1024: raise ValueError('control_resource_limit')
               try: text=data.decode('utf-8')
@@ -509,9 +536,18 @@ jobs:
               identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
               if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
                   raise ValueError('invalid_control')
+              if isinstance(metadata,dict):
+                  name=fields.get('name','').strip()
+                  if name and name!=identity[0] and len(name)<=256 and not any(ord(c)<32 or ord(c)==127 for c in name) and not any(c in name for c in ('://','?','#','\\')):
+                      metadata['name']=name
+                  metadata['package_id']=identity[0]
+                  version=identity[1]
+                  if len(version)<=128 and re.fullmatch(r'[A-Za-z0-9.+:~_-]+',version): metadata['version']=version
+                  architecture=identity[2]
+                  if len(architecture)<=64 and re.fullmatch(r'[A-Za-z0-9.+_-]+',architecture): metadata['architecture']=architecture
               return identity
 
-          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10):
+          def validate_control(path, maximum_bytes=1024*1024, maximum_entries=1024, timeout=10, metadata=None):
               # Consume dpkg's control tar as a bounded stream, never dpkg-deb -f (which
               # materializes arbitrarily expanded fields before the caller sees them).
               process=subprocess.Popen(['dpkg-deb','--ctrl-tarfile',str(path)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -547,7 +583,7 @@ jobs:
                               if len(data)!=member.size: raise ValueError('invalid_control')
                               if member.name in ('control','./control'):
                                   if control is not None: raise ValueError('invalid_control')
-                                  control=parse_control(data)
+                                  control=parse_control(data,metadata=metadata)
                   while stream.read(32768): pass
                   status=process.wait()
                   if expired.is_set(): raise ValueError('control_timeout')
