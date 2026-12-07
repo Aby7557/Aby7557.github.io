@@ -1,0 +1,1 @@
+[{"filename": "com.Axs.glasssuitex_1.5_iphoneos-arm64.deb", "status": "failure", "name": "GlasscapeX", "version": "1.5", "architecture": "iphoneos-arm64", "error": "invalid_control"}, {"filename": "com.Axs.glasssuitex_1.5_iphoneos-arm64e.deb", "status": "failure", "name": "GlasscapeX", "version": "1.5", "architecture": "iphoneos-arm64e", "error": "invalid_control"}]
