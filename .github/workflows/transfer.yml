@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 17
+# RepoMgr-Transfer-Template: 18
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -69,9 +69,9 @@ jobs:
               if isinstance(name,str):
                   name=name.strip()
                   if name and len(name)<=256 and not any(ord(c)<32 or ord(c)==127 for c in name) and not any(c in name for c in ('://','?','#','\\')): result['name']=name
-              for field,limit,pattern in (("package_id",256,r'[a-z0-9][a-z0-9+.-]*'),("version",128,r'[A-Za-z0-9.+:~_-]+'),("architecture",64,r'[A-Za-z0-9.+_-]+')):
+              for field,limit,pattern in (("package_id",256,r'[A-Za-z0-9][A-Za-z0-9+.-]*'),("version",128,r'[A-Za-z0-9.+:~_-]+'),("architecture",64,r'[A-Za-z0-9.+_-]+')):
                   value=item.get(field)
-                  if isinstance(value,str) and len(value)<=limit and re.fullmatch(pattern,value): result[field]=value
+                  if isinstance(value,str) and len(value)<=limit and re.fullmatch(pattern,value): result[field]=value.lower() if field=='package_id' else value
               return result
 
           def validate_signed_redirect(url, original):
@@ -242,9 +242,11 @@ jobs:
               try: text=data.decode('utf-8')
               except UnicodeDecodeError: raise ValueError('invalid_control') from None
               fields={}; current=None; continuations=0
-              lines=text.splitlines()
+              # 仅按 deb 的 LF / CRLF 分行，不能把 Unicode 分隔符当换行而截短身份。
+              lines=text.split('\n')
               if len(lines)>8192: raise ValueError('control_resource_limit')
               for line in lines:
+                  if line.endswith('\r'): line=line[:-1]
                   if len(line.encode('utf-8'))>65536: raise ValueError('control_resource_limit')
                   if not line.strip(): continue
                   if line.startswith((' ','\t')):
@@ -260,7 +262,10 @@ jobs:
                       # Leave room for dpkg-scanpackages' integrity fields.
                       if len(fields)>120: raise ValueError('control_resource_limit')
                   if len(fields[current].encode('utf-8'))>65536: raise ValueError('control_resource_limit')
-              identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
+              identity=[fields.get(k,'') for k in ('package','version','architecture')]
+              # dpkg 将旧包的 ASCII 大写 Package 规范为小写；原始非 ASCII 必须先拒绝。
+              if len(identity[0])>256 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9+.-]*',identity[0]): raise ValueError('invalid_control')
+              identity[0]=identity[0].lower()
               if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
                   raise ValueError('invalid_control')
               if isinstance(metadata,dict):
@@ -381,6 +386,11 @@ jobs:
                       validate_payload(tmp)
                       dest=Path('debs')/re.sub(r'[^A-Za-z0-9._+-]','_', '_'.join(fields)+'.deb')
                       if len(dest.name)>240: raise ValueError('invalid_control')
+                      # 规范身份不能绕过旧混合大小写文件的同名保护；保留已存在的实际路径。
+                      aliases=[path for path in dest.parent.iterdir() if path.name.lower()==dest.name.lower()]
+                      if len(aliases)>1: raise ValueError('filename_conflict')
+                      if aliases: dest=aliases[0]
+                      if dest.is_symlink() or not re.fullmatch(r'[A-Za-z0-9._+~-]+\.deb',dest.name) or '..' in dest.name: raise ValueError('filename_conflict')
                       result['repo_path']=dest.as_posix(); result['sha256']=digest
                       if dest.exists():
                           if hashlib.sha256(dest.read_bytes()).hexdigest()!=digest: raise ValueError('filename_conflict')
@@ -515,9 +525,11 @@ jobs:
               try: text=data.decode('utf-8')
               except UnicodeDecodeError: raise ValueError('invalid_control') from None
               fields={}; current=None; continuations=0
-              lines=text.splitlines()
+              # 仅按 deb 的 LF / CRLF 分行，不能把 Unicode 分隔符当换行而截短身份。
+              lines=text.split('\n')
               if len(lines)>8192: raise ValueError('control_resource_limit')
               for line in lines:
+                  if line.endswith('\r'): line=line[:-1]
                   if len(line.encode('utf-8'))>65536: raise ValueError('control_resource_limit')
                   if not line.strip(): continue
                   if line.startswith((' ','\t')):
@@ -533,7 +545,10 @@ jobs:
                       # Leave room for dpkg-scanpackages' integrity fields.
                       if len(fields)>120: raise ValueError('control_resource_limit')
                   if len(fields[current].encode('utf-8'))>65536: raise ValueError('control_resource_limit')
-              identity=[fields.get(k,'').strip() for k in ('package','version','architecture')]
+              identity=[fields.get(k,'') for k in ('package','version','architecture')]
+              # dpkg 将旧包的 ASCII 大写 Package 规范为小写；原始非 ASCII 必须先拒绝。
+              if len(identity[0])>256 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9+.-]*',identity[0]): raise ValueError('invalid_control')
+              identity[0]=identity[0].lower()
               if not all(identity) or any(any(c.isspace() or ord(c)<32 for c in v) for v in identity) or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',identity[0]):
                   raise ValueError('invalid_control')
               if isinstance(metadata,dict):
@@ -615,8 +630,9 @@ jobs:
           output=[]
           for stanza in Path('Packages').read_text().split('\n\n'):
               if not stanza.strip(): continue
-              match=re.search(r'^Package: ([a-z0-9][a-z0-9+.-]*)$',stanza,re.M)
-              path=Path('depictions')/match[1]/'depiction.json' if match else None
+              match=re.search(r'^Package: ([A-Za-z0-9][A-Za-z0-9+.-]*)$',stanza,re.M)
+              # 仅规范身份目录查找，不修改包文件、索引文件名或摘要。
+              path=Path('depictions')/match[1].lower()/'depiction.json' if match else None
               if path and path.is_file():
                   document=json.loads(path.read_text())
                   metadata=document.get('repomgr',{})
