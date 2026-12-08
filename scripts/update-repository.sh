@@ -1,5 +1,7 @@
 #!/bin/bash
 # Index debs/ into an APT source served by GitHub Pages.
+# REPOMGR_SOURCE_INFO: root-release-v1
+# Optional repository-root Release supplies identity only; it is never copied.
 # Runs in GitHub Actions on every push to main, and by hand on a machine
 # that has dpkg-dev (dpkg-scanpackages), gzip, bzip2, xz and python3.
 set -euo pipefail
@@ -295,15 +297,124 @@ if command -v bzip2 >/dev/null 2>&1; then
     bzip2 -9 -c Packages > Packages.bz2
 fi
 
-python3 - "$OUT" "$ORIGIN" "$LABEL" "$CODENAME" "$SOURCE_URL" <<'PY'
+python3 - "$OUT" "$ORIGIN" "$LABEL" "$CODENAME" "$SOURCE_URL" "$ROOT" <<'PYRELEASE'
 import hashlib
+import os
+import re
+import stat
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
 
-root, origin, label, codename, source_url = sys.argv[1:6]
+root, origin, label, codename, source_url, source_root = sys.argv[1:7]
 root = Path(root).resolve()
+
+
+def read_source_identity(path):
+    """root-release-v1: one bounded UTF-8 stanza, identity-only allowlist."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    # Do not silently treat an existing unreadable/non-regular file as absent.
+    # O_NONBLOCK/O_NOFOLLOW also prevent a replacement FIFO/symlink blocking us.
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("root Release must be a regular, non-symlink file")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("root Release must be a regular file")
+        if info.st_size > 1024 * 1024:
+            raise ValueError("file exceeds 1 MiB")
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("file exceeds 1 MiB")
+    text = raw.decode("utf-8", errors="strict")
+    if any((unicodedata.category(char) == "Cc" and char not in "\t\n\r")
+           or 0x2028 <= ord(char) <= 0x202E or 0x2066 <= ord(char) <= 0x2069
+           for char in text):
+        # Preserve harmless format scalars (e.g. emoji ZWJ), not bidi controls
+        # or Unicode line separators masquerading as part of a field value.
+        raise ValueError("forbidden control character")
+    text = text.replace("\r\n", "\n")
+    if "\r" in text:
+        raise ValueError("bare CR is not permitted")
+    lines = text.split("\n")
+    if len(lines) > 16384:
+        raise ValueError("line budget exceeds 16384")
+    values, sizes = {}, {}
+    current = None
+    ended = False
+    continuations = 0
+    for line in lines:
+        if len(line.encode("utf-8")) > 65536:
+            raise ValueError("line exceeds 65536 bytes")
+        if line == "":
+            if values:
+                ended = True
+            continue
+        if ended:
+            raise ValueError("multiple stanzas are not permitted")
+        if line.startswith((" ", "\t")):
+            if current is None:
+                raise ValueError("orphan continuation")
+            continuations += 1
+            if continuations > 8192:
+                raise ValueError("continuation budget exceeds 8192")
+            part = line[1:]
+            values[current].append(part)
+            sizes[current] += 1 + len(part.encode("utf-8"))
+        else:
+            match = re.fullmatch(r"([A-Za-z0-9-]{1,128}):[ \t]*(.*)", line)
+            if match is None:
+                raise ValueError("malformed ASCII field name/header")
+            current, part = match[1].lower(), match[2]
+            if current in values:
+                raise ValueError("duplicate field (case-insensitive)")
+            if len(values) >= 256:
+                raise ValueError("field budget exceeds 256")
+            continuations = 0
+            values[current] = [part]
+            # Match the App helper's budget: count bytes after the colon,
+            # including separator whitespace, plus each raw continuation line.
+            sizes[current] = len(line.split(":", 1)[1].encode("utf-8"))
+        if sizes[current] > 256 * 1024:
+            raise ValueError("field value exceeds 256 KiB")
+    if not values:
+        raise ValueError("root Release has no fields")
+    identity = {key: "\n".join(parts) for key, parts in values.items()
+                if key in ("origin", "label", "description", "cydiaicon", "icon")}
+    for key in ("origin", "label"):
+        if key in identity:
+            value = identity[key]
+            if not value.strip() or any(char in value for char in "\t\n\u2028\u2029"):
+                raise ValueError(key + " must be nonempty, single-line and tab-free")
+            if len(value.encode("utf-16-le")) // 2 > 256:
+                raise ValueError(key + " exceeds 256 UTF-16 units")
+    if "description" in identity:
+        value = identity["description"]
+        if any(char in value for char in "\t\u2028\u2029"):
+            raise ValueError("description allows LF but not tab or Unicode line separators")
+        if len(value.encode("utf-16-le")) // 2 > 350:
+            raise ValueError("description exceeds 350 UTF-16 units")
+    return identity
+
+
+def release_field(name, value):
+    # Treat values only as data: never interpolate them into executable code.
+    # Each LF becomes a continuation, including empty and header-looking lines.
+    first, *rest = value.split("\n")
+    return [name + ": " + first] + [" " + line for line in rest]
+
+
+identity = {"origin": origin, "label": label,
+            "description": "Abyss jailbreak repository"}
+try:
+    identity.update(read_source_identity(Path(source_root) / "Release"))
+except (OSError, UnicodeError, ValueError) as error:
+    raise SystemExit("Invalid root Release (root-release-v1): " + str(error)) from None
 
 architectures = set()
 for block in (root / "Packages").read_text(encoding="utf-8", errors="replace").split("\n\n"):
@@ -313,19 +424,23 @@ for block in (root / "Packages").read_text(encoding="utf-8", errors="replace").s
 for arch in ("iphoneos-arm", "iphoneos-arm64", "iphoneos-arm64e"):
     architectures.add(arch)
 
-release = [
-    f"Origin: {origin}",
-    f"Label: {label}",
-    f"Suite: stable",
-    f"Codename: {codename}",
-    "Version: 1.0",
-    "Architectures: " + " ".join(sorted(architectures)),
-    "Components: main",
-    "Description: Abyss jailbreak repository",
-    f"Date: {format_datetime(datetime.now(timezone.utc))}",
-    f"Support: {source_url}",
-
-]
+release = []
+for name, value in (
+    ("Origin", identity["origin"]),
+    ("Label", identity["label"]),
+    ("Suite", "stable"),
+    ("Codename", codename),
+    ("Version", "1.0"),
+    ("Architectures", " ".join(sorted(architectures))),
+    ("Components", "main"),
+    ("Description", identity["description"]),
+    ("Date", format_datetime(datetime.now(timezone.utc))),
+    ("Support", source_url),
+):
+    release.extend(release_field(name, value))
+for key, name in (("cydiaicon", "CydiaIcon"), ("icon", "Icon")):
+    if key in identity:
+        release.extend(release_field(name, identity[key]))
 
 for heading, algorithm in (
     ("MD5Sum", "md5"),
@@ -376,4 +491,4 @@ for suite in ("stable", codename):
             header.append(f" {hashlib.new(algorithm, data).hexdigest()} {len(data):>16} {name}")
     (dist / "Release").write_text("\n".join(header) + "\n", encoding="utf-8")
     print("Distribution written:", suite)
-PY
+PYRELEASE
