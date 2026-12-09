@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 18
+# RepoMgr-Transfer-Template: 19
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -504,6 +504,8 @@ jobs:
           # runs from the checkout and must create public/Packages and all site assets.
           # Its index/layout is authoritative; common compression, Release and signing
           # finalization below is mandatory for both publication entry points.
+          # REPOMGR_SOURCE_INFO: root-release-v1
+          # The checkout's root Release overrides display identity only, never index layout.
           set -euo pipefail
           export REPOMGR_SOURCE_ROOT="$PWD"
           rm -rf public
@@ -655,7 +657,7 @@ jobs:
           touch .nojekyll
           # Always regenerate compressed variants, including ones copied from an old source.
           python3 - <<'PYRELEASE'
-          import bz2, gzip, hashlib, lzma, os, re, subprocess, tempfile
+          import bz2, gzip, hashlib, lzma, os, re, stat, subprocess, tempfile
           from datetime import datetime, timedelta, timezone
           from email.utils import format_datetime
           from pathlib import Path
@@ -701,9 +703,69 @@ jobs:
               if p.exists(): p.write_bytes(lzma.compress(data,format=fmt))
           if Path('Packages.zst').exists():
               subprocess.run(['zstd','-q','-f','Packages','-o','Packages.zst'],check=True)
+          # Validate the complete root stanza, even fields that are NOT eligible overrides.
+          # Only an absent root Release permits fallback; malformed/non-regular roots fail
+          # closed, including symlinks. Bounded reads avoid trusting stat size alone.
+          def source_info(text):
+              text=text.replace('\r\n','\n')
+              # Match the App's explicit unsafe set; emoji ZWJ/variation scalars are data.
+              if any((ord(c)<32 or 0x7f<=ord(c)<=0x9f or 0x2028<=ord(c)<=0x202e or 0x2066<=ord(c)<=0x2069) and c not in '\n\t' for c in text):
+                  raise ValueError('unsafe control character')
+              lines=text.split('\n')
+              if len(lines)>16384: raise ValueError('line budget exceeded')
+              records={}; current=None; ended=False; continuations=0; value_bytes=0
+              for line in lines:
+                  size=len(line.encode('utf-8'))
+                  if size>65536: raise ValueError('line too long')
+                  if line.startswith((' ','\t')):
+                      continuations+=1; value_bytes+=size
+                      if current is None or continuations>8192 or value_bytes>256*1024:
+                          raise ValueError('orphan continuation or field budget exceeded')
+                      records[current].append(line)
+                      continue
+                  if not line:
+                      if records: ended=True
+                      current=None
+                      continue
+                  if ended: raise ValueError('multiple stanzas')
+                  match=re.fullmatch(r'([A-Za-z0-9-]{1,128}):(.*)',line)
+                  if not match: raise ValueError('malformed field')
+                  current=match[1].lower()
+                  if current in records or len(records)>=256: raise ValueError('duplicate field or field budget exceeded')
+                  records[current]=[line]; continuations=0; value_bytes=len(match[2].encode('utf-8'))
+              if not records: raise ValueError('empty stanza')
+              for field in ('origin','label','description'):
+                  if field not in records: continue
+                  block=records[field]
+                  value=block[0].split(':',1)[1].lstrip(' \t')+''.join('\n'+line[1:] for line in block[1:])
+                  units=len(value.encode('utf-16-le'))//2
+                  if field=='description':
+                      if units>350 or '\t' in value: raise ValueError('invalid Description')
+                  elif not value.strip() or units>256 or '\n' in value or '\t' in value:
+                      raise ValueError('invalid '+field)
+              return text,records
+
+          root_text=None; root_fields={}
+          source_release=source/'Release'
+          if source.resolve()!=root.resolve():
+              try:
+                  fd=os.open(source_release,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+              except FileNotFoundError:
+                  pass
+              except OSError as error:
+                  raise SystemExit('Invalid root Release: '+str(error)) from None
+              else:
+                  try:
+                      with os.fdopen(fd,'rb') as stream:
+                          if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode): raise ValueError('not a regular file')
+                          raw=stream.read(1024*1024+1)
+                      if not raw or len(raw)>1024*1024: raise ValueError('empty or exceeds 1 MiB')
+                      root_text,root_fields=source_info(raw.decode('utf-8'))
+                  except (OSError,ValueError) as error:
+                      raise SystemExit('Invalid root Release: '+str(error)) from None
           release=Path('Release')
-          old=release if release.is_file() else source/'Release'
-          text=old.read_text(encoding='utf-8') if old.is_file() else ''
+          old=release if release.is_file() else source_release
+          text=root_text if old==source_release and root_text is not None else (old.read_text(encoding='utf-8') if old.is_file() else '')
           # InRelease-only repositories still have identity metadata worth preserving.
           if not text:
               inline=next((base/'InRelease' for base in (root,source) if (base/'InRelease').is_file()),None)
@@ -731,6 +793,24 @@ jobs:
           if not identity:
               name=os.environ.get('GITHUB_REPOSITORY','repository').rsplit('/',1)[-1]
               identity=[f'Origin: {name}',f'Label: {name}','Suite: stable','Codename: sileo','Architectures: iphoneos-arm64 iphoneos-arm64e','Components: main',f'Description: {name}']
+          # Keep output/indexer layout and all other identity fields authoritative. Missing
+          # root fields do not delete output fields. Icon aliases are one semantic slot:
+          # a root CydiaIcon wins over a retained legacy Icon (including in root itself).
+          overrides={field:block for field,block in root_fields.items() if field in ('origin','label','description')}
+          icon=next((field for field in ('cydiaicon','icon') if field in root_fields),None)
+          if icon: overrides[icon]=root_fields[icon]
+          if overrides:
+              merged=[]; skip=False
+              for line in identity:
+                  if not line.startswith((' ','\t')):
+                      field=line.split(':',1)[0].lower()
+                      skip=field in overrides or (icon is not None and field in ('cydiaicon','icon'))
+                  if not skip: merged.append(line)
+              canonical={'origin':'Origin','label':'Label','description':'Description','cydiaicon':'CydiaIcon','icon':'Icon'}
+              for field,block in overrides.items():
+                  merged.append(canonical[field]+':'+block[0].split(':',1)[1])
+                  merged.extend(block[1:])
+              identity=merged
           identity.append('Date: '+format_datetime(datetime.now(timezone.utc),usegmt=True))
           try:
               validity_days=int(os.environ.get('REPOMGR_VALIDITY_DAYS','7'))
