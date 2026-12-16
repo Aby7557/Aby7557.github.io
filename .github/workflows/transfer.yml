@@ -1,5 +1,5 @@
 # RepoMgr-Transfer-API: 1
-# RepoMgr-Transfer-Template: 19
+# RepoMgr-Transfer-Template: 20
 name: Cloud transfer deb
 run-name: "RepoMgr ${{ inputs.task_id }}"
 
@@ -11,9 +11,15 @@ run-name: "RepoMgr ${{ inputs.task_id }}"
         required: true
       files:
         description: "JSON array of {url, filename}"
-        required: true
+        required: false
+      rebuild_only:
+        description: "Rebuild the repository index and retry Pages deployment for a previous task_id; do not download or transfer packages"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -29,7 +35,7 @@ jobs:
     timeout-minutes: 45
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_attempt_2.outputs.page_url || steps.deployment_attempt_3.outputs.page_url }}
     steps:
       - name: Enforce publication branch
         shell: bash
@@ -41,14 +47,36 @@ jobs:
             echo 'Cloud transfer is only allowed on the default publication branch; no files were transferred or deployed.' | tee -a "$GITHUB_STEP_SUMMARY" >&2
             exit 1
           fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
       - name: Install transfer and publisher tools
         run: sudo apt-get update && sudo apt-get install -y dpkg xz-utils bzip2 gzip zstd dpkg-dev gnupg
+      - name: Validate deployment-only recovery
+        id: rebuild
+        if: inputs.rebuild_only == true
+        shell: bash
+        env:
+          TASK_ID: ${{ inputs.task_id }}
+        run: |
+          set -euo pipefail
+          python3 - "$TASK_ID" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PYRECOVER'
+          import json,re,sys
+          from pathlib import Path
+          task,out,summary=sys.argv[1:]
+          if not re.fullmatch(r'[A-Za-z0-9-]{1,64}',task): raise SystemExit('Invalid task_id for deployment recovery')
+          result=Path('.repomgr-results',task+'.json')
+          if not result.is_file(): raise SystemExit(f'No committed transfer results for task_id {task}; refusing deployment-only recovery')
+          rows=json.loads(result.read_text(encoding='utf-8'))
+          if not isinstance(rows,list) or not any(isinstance(row,dict) and row.get('status') in ('success','skipped') for row in rows):
+              raise SystemExit('Stored transfer results contain no successful or already-present packages')
+          with open(out,'a',encoding='utf-8') as f: f.write('has_changes=true\n')
+          with open(summary,'a',encoding='utf-8') as f: f.write(f'Deployment-only recovery for `{task}`: reusing committed package results; no package download or commit will run.\n')
+          PYRECOVER
       - name: Download and commit
         id: transfer
+        if: inputs.rebuild_only != true
         shell: bash
         env:
           TASK_ID: ${{ inputs.task_id }}
@@ -119,8 +147,14 @@ jobs:
                   decoded=unquote(url,errors='strict')
                   if any(c.isspace() or ord(c)<32 or ord(c)==127 for c in decoded) or '\\' in decoded: raise ValueError('unsafe_url')
                   p=urlsplit(url)
-                  if p.scheme!='https' or not p.hostname or p.username is not None or p.password is not None or ('?' in url and not allow_signed_redirect) or '#' in url or p.port not in (None,443):
-                      raise ValueError('unsafe_url')
+                  # Workflow inputs may be retained in run metadata; reject likely
+                  # credentials embedded in path segments before any request.
+                  for segment in p.path.split('/'):
+                      part=unquote(segment,errors='strict')
+                      if (re.search(r'(?i)(?:token|secret|credential|authorization|api[_-]?key|signature)',part)
+                          or re.fullmatch(r'[A-Za-z0-9_-]{40,}',part)
+                          or (part.count('.')==2 and len(part)>60)):
+                          raise ValueError('unsafe_url')
                   host=p.hostname.encode('idna').decode('ascii')
                   if host.endswith('.') or not re.fullmatch(r'[A-Za-z0-9.-]+',host): raise ValueError('unsafe_url')
               except (ValueError,UnicodeError): raise ValueError('unsafe_url') from None
@@ -395,7 +429,20 @@ jobs:
                       if dest.exists():
                           if hashlib.sha256(dest.read_bytes()).hexdigest()!=digest: raise ValueError('filename_conflict')
                           result['status']='skipped'
-                      else: dest.write_bytes(data); result['status']='success'
+                      else:
+                          # Stage beside the destination so replacement is atomic on
+                          # this filesystem. A failed/short write never exposes a deb.
+                          fd,staged=tempfile.mkstemp(prefix='.'+dest.name+'.',suffix='.tmp',dir=dest.parent)
+                          try:
+                              with os.fdopen(fd,'wb') as output:
+                                  output.write(data); output.flush(); os.fsync(output.fileno())
+                              staged_path=Path(staged)
+                              if staged_path.stat().st_size!=len(data) or hashlib.sha256(staged_path.read_bytes()).hexdigest()!=digest:
+                                  raise ValueError('filename_conflict')
+                              os.replace(staged,dest)
+                          finally:
+                              Path(staged).unlink(missing_ok=True)
+                          result['status']='success'
                   except Exception as error:
                       allowed={'unsafe_url','invalid_signed_redirect','dns_failed','download_failed','file_too_large','cloudflare_challenge','http_forbidden','redirect_limit','invalid_input','invalid_filename','invalid_sha256','invalid_archive','checksum_mismatch','invalid_control','control_resource_limit','control_timeout','invalid_payload','payload_resource_limit','payload_timeout','filename_conflict'}
                       result['error']=str(error) if isinstance(error,ValueError) and str(error) in allowed else 'transfer_failed'
@@ -413,6 +460,7 @@ jobs:
           Path('.repomgr-results',task+'.json').write_text(json.dumps(results,ensure_ascii=False),encoding='utf-8')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
               for state in ['success','skipped','failure']: f.write(f"{state}: {sum(r['status']==state for r in results)}\n")
+              f.write('SHA-256 confirms bytes match the supplied digest; it does not authenticate the publisher.\n')
           with open(os.environ['GITHUB_OUTPUT'],'a') as output:
               # Existing, verified files still need to rebuild and deploy Pages
               # after a prior run failed during indexing or deployment.
@@ -474,12 +522,12 @@ jobs:
             echo 'Repository changed repeatedly; retry the task.' >&2
             exit 1
           fi
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
         id: pages
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
       # Authenticated Jobs API exposes actual build SHA, not trigger head_sha.
       - name: Capture actual publication commit
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
         id: publication_identity
         shell: bash
         run: |
@@ -492,7 +540,7 @@ jobs:
           REPOMGR_SIGNING_PASSPHRASE: ${{ secrets.REPOMGR_SIGNING_PASSPHRASE }}
           REPOMGR_SIGNING_FINGERPRINT: ${{ vars.REPOMGR_SIGNING_FINGERPRINT }}
           REPOMGR_VALIDITY_DAYS: ${{ vars.REPOMGR_VALIDITY_DAYS || '7' }}
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
         shell: bash
         run: |
           sudo apt-get update
@@ -858,7 +906,7 @@ jobs:
             printf '<!doctype html><meta charset=utf-8><meta name=viewport content=width=device-width><title>APT Repository</title><h1>APT Repository</h1><p>添加此地址到 Sileo。</p>' > index.html
           fi
       - name: Record publication provenance ${{ steps.publication_identity.outputs.commit }}
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
         shell: bash
         env:
           PUBLICATION_COMMIT: ${{ steps.publication_identity.outputs.commit }}
@@ -875,19 +923,77 @@ jobs:
           (root/'.repomgr-publication.json').write_text(json.dumps(manifest)+'\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary: summary.write('\nPublication commit: `'+manifest['commit']+'`\nIndex SHA256: `'+manifest['indexSHA256']+'`\n')
           PYPROVENANCE
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
         with:
           path: public
-      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+      - name: Wait for Pages artifact visibility
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 <<'POLLARTIFACT'
+          import json,os,time,urllib.error,urllib.request
+          repo=os.environ['GITHUB_REPOSITORY']; run=os.environ['GITHUB_RUN_ID']; token=os.environ['GH_TOKEN']
+          endpoint=f'https://api.github.com/repos/{repo}/actions/runs/{run}/artifacts?per_page=100'
+          deadline=time.monotonic()+90
+          attempt=0
+          while attempt<18 and time.monotonic()<deadline:
+              attempt+=1
+              request=urllib.request.Request(endpoint,headers={'Accept':'application/vnd.github+json','Authorization':'Bearer '+token,'X-GitHub-Api-Version':'2022-11-28'})
+              try:
+                  with urllib.request.urlopen(request,timeout=max(1,min(10,deadline-time.monotonic()))) as response: data=json.load(response)
+                  artifact=next((x for x in data.get('artifacts',[]) if x.get('name')=='github-pages' and not x.get('expired')),None)
+                  if artifact:
+                      print(f"Pages artifact visible: id={artifact.get('id')} size={artifact.get('size_in_bytes')}")
+                      break
+                  print(f'Pages artifact not visible yet (poll {attempt}/18).')
+              except urllib.error.HTTPError as error:
+                  retryable=error.code in (404,429) or error.code>=500 or (error.code==403 and (error.headers.get('Retry-After') or error.headers.get('X-RateLimit-Remaining')=='0'))
+                  print(f'Artifact API returned HTTP {error.code} (poll {attempt}/18).')
+                  if not retryable: raise
+              except (urllib.error.URLError,TimeoutError) as error:
+                  print(f'Artifact API temporarily unavailable (poll {attempt}/18): {type(error).__name__}')
+              if attempt>=18 or time.monotonic()>=deadline: raise SystemExit('github-pages artifact did not become visible within 90 seconds; package transfer remains committed and deployment-only recovery is available.')
+              time.sleep(min(5,max(0,deadline-time.monotonic())))
+          POLLARTIFACT
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
         id: deployment
-        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && steps.transfer.outputs.has_changes == 'true'
+        continue-on-error: true
+        if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true')
+      - name: Retry Pages deployment (attempt 2)
+        id: deployment_retry_2
+        if: steps.deployment.outcome == 'failure'
+        continue-on-error: true
+        shell: bash
+        run: sleep 15
+      - name: Deploy Pages (attempt 2)
+        id: deployment_attempt_2
+        if: steps.deployment.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+      - name: Retry Pages deployment (attempt 3)
+        if: steps.deployment.outcome == 'failure' && steps.deployment_attempt_2.outcome == 'failure'
+        shell: bash
+        run: sleep 30
+      - name: Deploy Pages (attempt 3)
+        id: deployment_attempt_3
+        if: steps.deployment.outcome == 'failure' && steps.deployment_attempt_2.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+      - name: Fail if Pages deployment failed
+        if: always() && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && (steps.transfer.outputs.has_changes == 'true' || steps.rebuild.outputs.has_changes == 'true') && steps.deployment.outcome != 'success' && steps.deployment_attempt_2.outcome != 'success' && steps.deployment_attempt_3.outcome != 'success'
+        shell: bash
+        run: exit 1
       - name: Summarize per-file transfer outcome
         if: always()
         shell: bash
         env:
           TASK_ID: ${{ inputs.task_id }}
-          DEPLOY_OUTCOME: ${{ steps.deployment.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deployment_attempt_3.outcome == 'success' && 'success' || steps.deployment_attempt_2.outcome == 'success' && 'success' || steps.deployment.outcome }}
+          DEPLOY_ATTEMPTS: ${{ steps.deployment_attempt_3.outcome != 'skipped' && '3' || steps.deployment_attempt_2.outcome != 'skipped' && '2' || '1' }}
         run: |
           set -euo pipefail
           [[ "$TASK_ID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || exit 0
@@ -897,12 +1003,12 @@ jobs:
             exit 0
           fi
           python3 - "$result" "$GITHUB_STEP_SUMMARY" "$DEPLOY_OUTCOME" <<'PYOUTCOME'
-          import json,sys
+          import json,os,sys
           from pathlib import Path
           rows=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
           counts={state:sum(row.get('status')==state for row in rows) for state in ('success','skipped','failure')}
           with open(sys.argv[2],'a',encoding='utf-8') as summary:
-              summary.write(f"\n### RepoMgr final outcome\n- Transferred files: {counts['success']}\n- Already present: {counts['skipped']}\n- Failed files: {counts['failure']}\n- Pages deployment: {sys.argv[3]}\n")
+              summary.write(f"\n### RepoMgr final outcome\n- Transferred files: {counts['success']}\n- Already present: {counts['skipped']}\n- Failed files: {counts['failure']}\n- Pages deployment: {sys.argv[3]} (attempt {os.environ.get('DEPLOY_ATTEMPTS','1')}/3)\n")
           if counts['failure']:
               print(f"Per-file transfer had {counts['failure']} failure(s); Pages deployment outcome: {sys.argv[3]}",file=sys.stderr)
               raise SystemExit(1)
@@ -910,6 +1016,8 @@ jobs:
               print('No file was transferred or already present.',file=sys.stderr)
               raise SystemExit(1)
           if sys.argv[3] != 'success':
-              print('Files may be committed, but Pages is not published. Retry deployment.',file=sys.stderr)
+              with open(sys.argv[2],'a',encoding='utf-8') as summary:
+                  summary.write(f"\nPackages are committed, but Pages deployment needs recovery. Dispatch `Cloud transfer deb` with `task_id={os.environ.get('TASK_ID')}` and `rebuild_only=true`; this reuses the committed DEBs and does not download or commit packages.\n")
+              print('Files may be committed, but Pages is not published. Dispatch Cloud transfer deb with the same task_id and rebuild_only=true.',file=sys.stderr)
               raise SystemExit(1)
           PYOUTCOME
